@@ -1,6 +1,7 @@
 // providers/azure.js — the Azure DevOps provider adapter for watch-pr.
 //
-// Owns everything host-specific: the `az` CLI, and decoding Azure's votes / build
+// Owns everything host-specific: the Azure DevOps web API (via azure-api.js, which uses
+// `az` only for a sign-in token), and decoding Azure's votes / build
 // policy / comment threads into the neutral provider contract that the core
 // (check.js) consumes. The core never learns it is talking to Azure — it only sees
 // the decoded shape below. Read-only against Azure: the only writes in the whole
@@ -13,10 +14,10 @@
 //   listMyOpenPrs()          optional: [{id,repo,createdAt}] of your open PRs (config.watchMine)
 //   listReviewRequestedPrs() optional: [{id,repo,createdAt}] awaiting your review (config.watchReviewRequests)
 
-const { exec } = require("child_process");
 const config = require("../config.js");
+const { createClient } = require("./azure-api.js");
 
-const AZ = config.azCliPath;
+let api = createClient();
 const ME = config.me; // your own comments are not "a reviewer waiting on you"
 
 // Azure DevOps web URL for a PR. Repo-aware, so the watcher works across repositories
@@ -25,32 +26,52 @@ function prUrl(repo, id) {
   return `${config.organization}/${config.project}/_git/${repo || config.defaultRepository}/pullrequest/${id}`;
 }
 
-function az(argsStr) {
-  return new Promise((resolve, reject) => {
-    exec(`"${AZ}" ${argsStr}`, { maxBuffer: 64 * 1024 * 1024, windowsHide: true, timeout: 180 * 1000 }, (err, stdout, stderr) => {
-      if (err) return reject(new Error((stderr || "").trim() || err.message));
-      try { resolve(JSON.parse(stdout || "null")); }
-      catch (e) { reject(new Error("bad JSON from az: " + e.message)); }
-    });
+// Tests swap in a client with a fake fetch and token.
+function setApiClient(client) { api = client; }
+
+// The web API answers with full objects; these keep only the fields the decoder reads, in the
+// exact shape the old `az --query` projections returned (missing fields become null), so the
+// decoding below did not have to change. Pure, exported for tests.
+const nul = (v) => (v === undefined ? null : v);
+function mapShow(pr) {
+  if (!pr) return null;
+  return {
+    status: nul(pr.status), mergeStatus: nul(pr.mergeStatus), isDraft: nul(pr.isDraft),
+    createdAt: nul(pr.creationDate), title: nul(pr.title),
+    sourceRef: nul(pr.sourceRefName), targetRef: nul(pr.targetRefName),
+    reviewers: pr.reviewers ? pr.reviewers.map((r) => ({ name: nul(r.displayName), vote: nul(r.vote), isContainer: nul(r.isContainer) })) : null,
+  };
+}
+function mapPolicies(evaluations) {
+  return (evaluations || []).map((e) => ({
+    name: nul(e.configuration && e.configuration.type && e.configuration.type.displayName),
+    status: nul(e.status),
+    buildId: nul(e.context && e.context.buildId),
+    pipeline: nul(e.context && e.context.buildDefinitionName),
+  }));
+}
+function mapThreads(threads) {
+  return (threads || []).map((t) => ({
+    id: nul(t.id), status: nul(t.status),
+    comments: t.comments ? t.comments.map((c) => ({ author: nul(c.author && c.author.displayName), type: nul(c.commentType), content: nul(c.content), updated: nul(c.lastUpdatedDate) })) : null,
+  }));
+}
+function mapPrRows(prs, withReviewers) {
+  return (prs || []).map((p) => {
+    const row = { id: nul(p.pullRequestId), repo: nul(p.repository && p.repository.name), createdAt: nul(p.creationDate) };
+    if (withReviewers) row.reviewers = p.reviewers ? p.reviewers.map((r) => ({ name: nul(r.displayName), vote: nul(r.vote) })) : null;
+    return row;
   });
 }
 
-// The `az` calls below run through a shell (az is a .cmd), so id and repository are
-// interpolated into a command line. Validate them against a strict whitelist first — this
-// is the trust boundary that stops shell-metacharacter injection from an untrusted repo/id
-// (e.g. a CSRF POST to /watch?repo=...). project comes from local (trusted) config.
+// id and repository end up in URL paths. Validate them against a strict whitelist first — this
+// is the trust boundary for untrusted input (e.g. a CSRF POST to /watch?repo=...); the values
+// are also URL-encoded. project comes from local (trusted) config.
 function assertSafeId(id) {
   if (!/^\d+$/.test(String(id))) throw new Error("PR id must be numeric");
 }
 function assertSafeRepo(repo) {
   if (!/^[A-Za-z0-9._/ -]+$/.test(String(repo))) throw new Error("invalid repository name");
-}
-// The identity is interpolated into the `az repos pr list` command below (unlike decodePr,
-// where `me` is only used for in-JS comparison). It comes from trusted local config, but
-// guard it anyway so a stray quote or shell metachar can't break out of the quoted argument.
-// Blacklist (not whitelist) so international names / apostrophes / emails still pass.
-function assertSafeIdentity(who) {
-  if (/["`$\\;&|<>%^!\r\n]/.test(String(who))) throw new Error("config.me contains characters unsafe for a shell argument");
 }
 
 // Decode Azure's reviewer votes into the neutral approval / block shape. Pure and exported so
@@ -88,10 +109,11 @@ async function decodePr(id, repo) {
   const repository = repo || config.defaultRepository;
   assertSafeId(id);
   assertSafeRepo(repository);
+  const artifactId = `vstfs:///CodeReview/CodeReviewId/${await api.projectId()}/${id}`;
   const [show, policies, threads] = await Promise.all([
-    az(`repos pr show --id ${id} --query "{status:status, mergeStatus:mergeStatus, isDraft:isDraft, createdAt:creationDate, title:title, sourceRef:sourceRefName, targetRef:targetRefName, reviewers:reviewers[].{name:displayName, vote:vote, isContainer:isContainer}}" -o json`),
-    az(`repos pr policy list --id ${id} --query "[].{name:configuration.type.displayName, status:status, buildId:context.buildId, pipeline:context.buildDefinitionName}" -o json`),
-    az(`devops invoke --area git --resource pullRequestThreads --route-parameters project=${config.project} repositoryId=${repository} pullRequestId=${id} --query "value[].{id:id, status:status, comments:comments[].{author:author.displayName, type:commentType, content:content, updated:lastUpdatedDate}}" -o json`),
+    api.get(api.projectPath(`git/pullrequests/${id}?api-version=7.1`)).then(mapShow),
+    api.get(api.projectPath(`policy/evaluations?artifactId=${encodeURIComponent(artifactId)}&api-version=7.1-preview.1`)).then((r) => mapPolicies(r.value)),
+    api.get(api.projectPath(`git/repositories/${encodeURIComponent(repository)}/pullRequests/${id}/threads?api-version=7.1`)).then((r) => mapThreads(r.value)),
   ]);
 
   const reviewers = (show && show.reviewers) || [];
@@ -191,13 +213,13 @@ async function ciFailureDetails(id, repo, decoded) {
   if (!failed.length) throw new Error("no failed build on this PR");
   const { buildId, pipeline } = failed[0];
   assertSafeId(buildId);
-  const timeline = await az(`devops invoke --area build --resource timeline --route-parameters project=${config.project} buildId=${buildId} --api-version 7.1 -o json`);
+  const timeline = await api.get(api.projectPath(`build/builds/${buildId}/timeline?api-version=7.1`));
   const records = ((timeline && timeline.records) || []).filter((r) => r.result === "failed");
   const step = records.find((r) => r.type === "Task" && r.log) || records.find((r) => r.log) || records[0] || {};
   let logLines = [];
   if (step.log && step.log.id) {
     assertSafeId(step.log.id);
-    const log = await az(`devops invoke --area build --resource logs --route-parameters project=${config.project} buildId=${buildId} logId=${step.log.id} --api-version 7.1 -o json`);
+    const log = await api.get(api.projectPath(`build/builds/${buildId}/logs/${step.log.id}?api-version=7.1`));
     logLines = pickLogLines((log && log.value) || [], 20);
   }
   return {
@@ -216,10 +238,10 @@ async function ciFailureDetails(id, repo, decoded) {
 async function listReviewInbox() {
   if (!ME) throw new Error("config.me must be set to your Azure display name");
   const [teams, prs] = await Promise.all([
-    az(`devops invoke --area core --resource teams --route-parameters projectId=${config.project} --query-parameters $mine=true $top=500 --api-version 7.1-preview -o json`),
-    az(`repos pr list --status active --top 1000 -o json`),
+    api.get(`/_apis/projects/${encodeURIComponent(api.project)}/teams?$mine=true&$top=500&api-version=7.1-preview.3`),
+    api.get(api.projectPath("git/pullrequests?searchCriteria.status=active&$top=1000&api-version=7.1")),
   ]);
-  return reviewInboxFrom(prs, (teams && teams.value) || [], ME, config.meUniqueName);
+  return reviewInboxFrom((prs && prs.value) || [], (teams && teams.value) || [], ME, config.meUniqueName);
 }
 
 // Pure filter behind listReviewInbox, exported for tests.
@@ -258,7 +280,7 @@ function reviewInboxFrom(prs, myTeams, me, meUniqueName) {
 // PRs" (config.watchMine) with zero manual registration. createdAt lets the core skip stale
 // PRs before paying for a per-PR decode.
 async function listMyOpenPrs() {
-  return rowsToPrs(await listByIdentity("creator"));
+  return rowsToPrs(mapPrRows(await listByIdentity("creator")));
 }
 
 // Optional: every open PR still awaiting MY review, as [{ id, repo, createdAt }] — powers "watch
@@ -269,21 +291,17 @@ async function listMyOpenPrs() {
 // reviewer card once I act. Identity is compared in JS (like decodePr), never in the query.
 async function listReviewRequestedPrs() {
   if (!ME) throw new Error("config.me must be set to your Azure display name to use reviewer auto-discovery");
-  assertSafeIdentity(ME);
-  const rows = await az(
-    `repos pr list --reviewer "${ME}" --status active --query "[].{id:pullRequestId, repo:repository.name, createdAt:creationDate, reviewers:reviewers[].{name:displayName, vote:vote}}" -o json`
-  );
-  return rowsToPrs((rows || []).filter((r) => awaitingMyReview(r, ME)));
+  const rows = mapPrRows(await listByIdentity("reviewer"), true);
+  return rowsToPrs(rows.filter((r) => awaitingMyReview(r, ME)));
 }
 
-// List active PRs filtered by my identity in the given role (powers listMyOpenPrs via
-// "creator"; the reviewer listing has its own vote-aware query above). `me` is the same display
-// name Azure shows; az resolves it to the account (`@me` is NOT supported by `az repos pr
-// list`). Relies on the CLI's configured org/project defaults, exactly like decodePr's calls.
-function listByIdentity(role) {
+// List active PRs filtered by my identity in the given role ("creator" or "reviewer"). The
+// identity is the signed-in account's id (the token's owner), the same account az resolved
+// from `me` before; `me` is still required because the vote and comment checks compare names.
+async function listByIdentity(role) {
   if (!ME) throw new Error(`config.me must be set to your Azure display name to use ${role} auto-discovery`);
-  assertSafeIdentity(ME);
-  return az(`repos pr list --${role} "${ME}" --status active --query "[].{id:pullRequestId, repo:repository.name, createdAt:creationDate}" -o json`);
+  const body = await api.get(api.projectPath(`git/pullrequests?searchCriteria.${role}Id=${await api.myId()}&searchCriteria.status=active&$top=1000&api-version=7.1`));
+  return (body && body.value) || [];
 }
 
 // Shared shaping for the two list calls → the neutral [{ id, repo, createdAt }] contract.
@@ -291,4 +309,4 @@ function rowsToPrs(rows) {
   return (rows || []).map((r) => ({ id: r.id, repo: r.repo || "", createdAt: r.createdAt || "" })).filter((r) => r.repo);
 }
 
-module.exports = { me: ME, prUrl, decodePr, listMyOpenPrs, listReviewRequestedPrs, listReviewInbox, ciFailureDetails, assertSafeId, assertSafeRepo, tallyVotes, awaitingMyReview, combineBuildStatus, pickLogLines, reviewInboxFrom };
+module.exports = { me: ME, prUrl, decodePr, listMyOpenPrs, listReviewRequestedPrs, listReviewInbox, ciFailureDetails, assertSafeId, assertSafeRepo, tallyVotes, awaitingMyReview, combineBuildStatus, pickLogLines, reviewInboxFrom, mapShow, mapPolicies, mapThreads, mapPrRows, setApiClient };

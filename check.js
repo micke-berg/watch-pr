@@ -99,7 +99,9 @@ function buildDisplay(pr, d, nowIso) {
 function diffLoop(pr, d, nowIso) {
   const seen = pr.seenThreads || {};
   const newComments = d.threads
-    .filter((t) => t.updated && t.updated > (seen[t.id] || ""))
+    // Compared as times, not text: the same moment can be written in different formats
+    // (the az CLI wrote "+00:00" with 6 decimals, the web API writes "Z" with 7).
+    .filter((t) => t.updated && (!seen[t.id] || Date.parse(t.updated) > Date.parse(seen[t.id])))
     .map((t) => ({ id: t.id, author: t.author, gist: t.gist, unresolved: t.unresolved }));
 
   const changes = {
