@@ -104,3 +104,15 @@ test("pruneDone: drops long-finished cards, keeps active + recent", () => {
   check.pruneDone(state);
   assert.deepEqual(state.watching.map((p) => p.id).sort(), [1, 3]);
 });
+
+test("diffLoop: a thread is not new just because its time is written in another format", () => {
+  const thread = (updated) => ({ id: "1", unresolved: true, author: "Alex", gist: "g", updated });
+  const pr = { seenThreads: { "1": "2026-11-23T10:48:26.873654+00:00" } };         // stored by the az CLI
+  const same = check.diffLoop(pr, decoded({ threads: [thread("2026-11-23T10:48:26.8736545Z")] }), NOW);
+  assert.equal(same.changes.newComments.length, 0);
+  assert.equal(same.actionNeeded.blockingComment, false);
+  const later = check.diffLoop(pr, decoded({ threads: [thread("2026-11-23T10:49:00.0000000Z")] }), NOW);
+  assert.equal(later.changes.newComments.length, 1);
+  const unseen = check.diffLoop({}, decoded({ threads: [thread("2026-11-23T10:49:00Z")] }), NOW);
+  assert.equal(unseen.changes.newComments.length, 1);
+});

@@ -51,7 +51,8 @@ quietly showing you fictional pull requests.
 - **The provider is one config line** (`"provider": "azure" | "github"`). The dashboard,
   poller, and notifications never learn which host they're talking to.
 - **Auth lives in the host CLI**, not here: you run `az login` or `gh auth login` once.
-  watch-pr holds no tokens.
+  watch-pr never stores a token. On Azure it borrows a short-lived one from `az` and keeps it
+  in memory.
 - The **only** OS-specific setup is the optional "always-on at login" step (below), because
   adding something to your login items should be a deliberate choice — not automatic.
 
@@ -81,8 +82,20 @@ Always-on-at-login, phone push, and the full list of settings are in [Setup](#se
 
 - **Node.js 18+**
 - Your host's CLI, authenticated once:
-  - **Azure DevOps:** `az` with the **azure-devops** extension → `az login`
+  - **Azure DevOps:** `az` → `az login`. watch-pr gets a sign-in token from `az` and calls the
+    Azure DevOps web API itself, so you don't need the azure-devops extension. For a PAT, a
+    proxy or Azure DevOps Server, see [Azure notes](#azure-notes).
   - **GitHub:** `gh` → `gh auth login`
+
+### Azure notes
+
+- **Sign in with `az login`.** A PAT on its own (`az devops login` or `AZURE_DEVOPS_EXT_PAT`)
+  isn't enough, because watch-pr needs the token that `az login` gives.
+- **Behind a proxy or TLS inspection?** Node doesn't pick up the settings `az` uses. Point
+  `NODE_EXTRA_CA_CERTS` at your company's certificate file, and on Node 24 or later set
+  `NODE_USE_ENV_PROXY=1` so Node uses `HTTPS_PROXY`.
+- **Azure DevOps Server** (self-hosted) isn't supported. watch-pr finds your org's tenant
+  through dev.azure.com, which a self-hosted server doesn't have.
 
 ## Setup
 
@@ -210,6 +223,7 @@ show up the instant it's created.)
 | `app.js` | all dashboard behavior (reads `state.json` + the endpoints) |
 | `check.js` | provider-agnostic poll + decode core + the notify/tidy/add-PR loop |
 | `providers/azure.js`, `providers/github.js` | the host adapters (the only host-specific code) |
+| `providers/azure-api.js` | the Azure DevOps web API client (token from `az`, kept in memory) |
 | `notify.js` / `notify.ps1` | cross-platform notifier (OS-detected) + the Windows toast helper |
 | `server.js` | static server + resident poller + endpoints |
 | `config.js` / `config.json` | settings (copy from `config.example.json`) |
@@ -247,8 +261,9 @@ learning which host it came from. Adding a host (GitLab, Bitbucket, …) is one 
 - **Local only** — the server binds to `127.0.0.1`. It also rejects requests whose `Host`
   isn't a localhost name (blocks DNS-rebinding) and cross-origin requests to its
   state-changing endpoints (blocks a random web page from driving it via CSRF).
-- **No secrets stored** — authentication is delegated to `az` / `gh`; watch-pr holds no
-  tokens. `config.json` and `state.json` are gitignored.
+- **No secrets stored**: authentication is delegated to `az` / `gh`. On Azure, the
+  short-lived sign-in token stays in memory and never reaches disk, logs or the dashboard.
+  `config.json` and `state.json` are gitignored.
 - **Optional phone push leaves your machine** — if you set `ntfyTopic`, PR titles/ids are
   POSTed to your ntfy server (default `ntfy.sh`). Leave it empty to keep everything local,
   or self-host ntfy via `ntfyServer`.

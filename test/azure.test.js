@@ -1,7 +1,8 @@
-// Azure adapter: the shell-injection input validation (the trust boundary before `az`).
+// Azure adapter: input validation, vote/build arithmetic, the web API mapping and the API client.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const az = require("../providers/azure.js");
+const { createClient } = require("../providers/azure-api.js");
 
 test("assertSafeId accepts numeric ids, rejects everything else", () => {
   az.assertSafeId(123);
@@ -99,4 +100,109 @@ test("reviewInboxFrom: PRs where I or one of my teams is asked, I have not voted
   assert.deepEqual(out.map((p) => p.id), [1, 2]);
   assert.equal(out[0].via, "Frontend Team");
   assert.equal(out[1].via, "you");
+});
+
+// ── Web API mapping: the full Azure objects become the exact shapes the old `az --query` gave ──
+test("mapShow keeps the decoder's fields and turns missing ones into null", () => {
+  const s = az.mapShow({
+    status: "active", mergeStatus: "succeeded", isDraft: true, creationDate: "2026-12-01T00:00:00Z", title: "t",
+    sourceRefName: "refs/heads/a", targetRefName: "refs/heads/main", description: "dropped",
+    reviewers: [{ displayName: "Alex", vote: 10, isContainer: false, uniqueName: "dropped" }, { displayName: "Team", vote: 0 }],
+  });
+  assert.deepEqual(s, {
+    status: "active", mergeStatus: "succeeded", isDraft: true, createdAt: "2026-12-01T00:00:00Z", title: "t",
+    sourceRef: "refs/heads/a", targetRef: "refs/heads/main",
+    reviewers: [{ name: "Alex", vote: 10, isContainer: false }, { name: "Team", vote: 0, isContainer: null }],
+  });
+  assert.equal(az.mapShow({}).reviewers, null);
+});
+
+test("mapPolicies reads the policy type, status and build from each evaluation", () => {
+  assert.deepEqual(az.mapPolicies([
+    { configuration: { type: { displayName: "Build" } }, status: "rejected", context: { buildId: 7, buildDefinitionName: "fe-ci" } },
+    { configuration: { type: { displayName: "Comment requirements" } }, status: "approved" },
+  ]), [
+    { name: "Build", status: "rejected", buildId: 7, pipeline: "fe-ci" },
+    { name: "Comment requirements", status: "approved", buildId: null, pipeline: null },
+  ]);
+  assert.deepEqual(az.mapPolicies(undefined), []);
+});
+
+test("mapThreads keeps id, status and each comment's author, type, text and time", () => {
+  assert.deepEqual(az.mapThreads([{ id: 1, status: "active", comments: [{ author: { displayName: "Alex" }, commentType: "text", content: "hi", lastUpdatedDate: "d", id: 9 }] }, { id: 2 }]), [
+    { id: 1, status: "active", comments: [{ author: "Alex", type: "text", content: "hi", updated: "d" }] },
+    { id: 2, status: null, comments: null },
+  ]);
+});
+
+test("mapPrRows gives id, repo and date, plus reviewer votes when asked", () => {
+  const prs = [{ pullRequestId: 5, repository: { name: "fe" }, creationDate: "d", reviewers: [{ displayName: "Me", vote: 0, id: "x" }] }];
+  assert.deepEqual(az.mapPrRows(prs), [{ id: 5, repo: "fe", createdAt: "d" }]);
+  assert.deepEqual(az.mapPrRows(prs, true), [{ id: 5, repo: "fe", createdAt: "d", reviewers: [{ name: "Me", vote: 0 }] }]);
+});
+
+// ── The API client: token caching, the one retry, read-only, and the token kept out of errors ──
+function fakeFetch(handler) {
+  const calls = [];
+  const fn = async (url, init) => {
+    calls.push({ url, init: init || {} });
+    const { status = 200, body = {} } = handler(url, calls.length) || {};
+    return { status, ok: status >= 200 && status < 300, json: async () => body, headers: { get: () => null } };
+  };
+  fn.calls = calls;
+  return fn;
+}
+const SECRET = "eyJ-test-token";
+
+test("client: one token for many requests, renewed only near expiry", async () => {
+  let now = 0, tokens = 0;
+  const fetch = fakeFetch(() => ({ body: { ok: 1 } }));
+  const c = createClient({ fetch, organization: "https://dev.azure.com/o", project: "P", now: () => now,
+    getToken: async () => { tokens++; return { token: SECRET + tokens, expiresAt: 60 * 60 * 1000 }; } });
+  await Promise.all([c.get("/a"), c.get("/b"), c.get("/c")]);
+  assert.equal(tokens, 1, "parallel requests share one token request");
+  now = 50 * 60 * 1000; await c.get("/d");
+  assert.equal(tokens, 1, "still valid 10 minutes before expiry");
+  now = 56 * 60 * 1000; await c.get("/e");
+  assert.equal(tokens, 2, "renewed inside the last 5 minutes");
+});
+
+test("client: a 401 or a 203 sign-in page renews the token once and retries", async () => {
+  for (const stale of [401, 203]) {
+    let tokens = 0;
+    const fetch = fakeFetch((url, n) => (n === 1 ? { status: stale } : { body: { v: 1 } }));
+    const c = createClient({ fetch, organization: "https://x", project: "P", getToken: async () => ({ token: SECRET + ++tokens, expiresAt: Date.now() + 3600e3 }) });
+    assert.deepEqual(await c.get("/a"), { v: 1 });
+    assert.equal(tokens, 2);
+    assert.equal(fetch.calls.length, 2);
+  }
+});
+
+test("client: a failure names the status and path, never the token, and every request is a GET", async () => {
+  const fetch = fakeFetch(() => ({ status: 500 }));
+  const c = createClient({ fetch, organization: "https://x", project: "P", getToken: async () => ({ token: SECRET, expiresAt: Date.now() + 3600e3 }) });
+  await assert.rejects(c.get("/_apis/thing?x=1"), (e) => /500/.test(e.message) && /\/_apis\/thing/.test(e.message) && !e.message.includes(SECRET));
+  for (const call of fetch.calls) assert.ok(!call.init.method || call.init.method === "GET");
+});
+
+test("decodePr through a fake API: one failing PR rejects on its own, the token stays out of the error", async () => {
+  const fetch = fakeFetch((url) => {
+    if (url.includes("/_apis/projects/")) return { body: { id: "proj-guid" } };
+    if (url.includes("/pullrequests/2?") || url.includes("/pullRequests/2/")) return { status: 404 };
+    if (url.includes("/policy/evaluations")) return { body: { value: [{ configuration: { type: { displayName: "Build" } }, status: "approved", context: { buildId: 3 } }] } };
+    if (url.includes("/threads")) return { body: { value: [{ id: 1, status: "active", comments: [{ author: { displayName: "Alex" }, commentType: "text", content: "fix this" }] }] } };
+    return { body: { status: "active", title: "One", isDraft: false, sourceRefName: "refs/heads/TIP-1-x", reviewers: [{ displayName: "Alex", vote: 10 }] } };
+  });
+  az.setApiClient(createClient({ fetch, organization: "https://x", project: "P", getToken: async () => ({ token: SECRET, expiresAt: Date.now() + 3600e3 }) }));
+  try {
+    const d = await az.decodePr(1, "fe");
+    assert.equal(d.title, "One");
+    assert.equal(d.ci, "passed");
+    assert.equal(d.approvals, 1);
+    assert.equal(d.openComments, 1);
+    assert.ok(fetch.calls.some((c) => c.url.includes(encodeURIComponent("vstfs:///CodeReview/CodeReviewId/proj-guid/1"))));
+    await assert.rejects(az.decodePr(2, "fe"), (e) => /404/.test(e.message) && !e.message.includes(SECRET));
+  } finally {
+    az.setApiClient(createClient());
+  }
 });
